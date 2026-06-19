@@ -2,6 +2,13 @@
 inference.py — Pipeline de preprocesamiento, carga de pesos e inferencia.
 Usado por app.py y también como módulo standalone.
 
+
+IMPORTANTE: este módulo 
+importa la arquitectura Generator directamente
+desde models/cyclegan/networks.py, para garantizar que coincide EXACTAMENTE
+con la red usada durante el entrenamiento (mismo bias=False, mismo orden
+de capas, etc.). No se redefine la arquitectura aquí.
+
 Uso rápido:
     from inference import CycleGANInference
     model = CycleGANInference("weights/G_A2B.pth")
@@ -9,89 +16,12 @@ Uso rápido:
 """
 
 import torch
-import torch.nn as nn
 from torchvision import transforms
 from PIL import Image
 import numpy as np
 
+from models.cyclegan.networks import Generator
 
-# ─────────────────────────────────────────────
-# Arquitectura del Generador ResNet (CycleGAN estándar)
-# ─────────────────────────────────────────────
-
-class ResidualBlock(nn.Module):
-    """Bloque residual con dos conv 3×3 y Instance Normalization."""
-    def __init__(self, channels: int):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.ReflectionPad2d(1),
-            nn.Conv2d(channels, channels, 3),
-            nn.InstanceNorm2d(channels),
-            nn.ReLU(inplace=True),
-            nn.ReflectionPad2d(1),
-            nn.Conv2d(channels, channels, 3),
-            nn.InstanceNorm2d(channels),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.block(x)
-
-
-class GeneratorResNet(nn.Module):
-    """
-    Generador ResNet de CycleGAN.
-    - Entrada:  imagen RGB 256×256 normalizada en [-1, 1]
-    - Salida:   imagen RGB 256×256 normalizada en [-1, 1]
-    - n_residual: 6 para imágenes ≤128px, 9 para 256px (por defecto)
-    """
-    def __init__(self, input_channels: int = 3, n_residual: int = 9):
-        super().__init__()
-
-        # Encoder
-        model = [
-            nn.ReflectionPad2d(3),
-            nn.Conv2d(input_channels, 64, 7),
-            nn.InstanceNorm2d(64),
-            nn.ReLU(inplace=True),
-        ]
-        in_ch = 64
-        for _ in range(2):          # 2 capas de downsampling
-            out_ch = in_ch * 2
-            model += [
-                nn.Conv2d(in_ch, out_ch, 3, stride=2, padding=1),
-                nn.InstanceNorm2d(out_ch),
-                nn.ReLU(inplace=True),
-            ]
-            in_ch = out_ch          # in_ch → 256
-
-        # Bloques residuales
-        for _ in range(n_residual):
-            model.append(ResidualBlock(in_ch))
-
-        # Decoder
-        for _ in range(2):          # 2 capas de upsampling
-            out_ch = in_ch // 2
-            model += [
-                nn.ConvTranspose2d(in_ch, out_ch, 3, stride=2, padding=1, output_padding=1),
-                nn.InstanceNorm2d(out_ch),
-                nn.ReLU(inplace=True),
-            ]
-            in_ch = out_ch          # in_ch → 64
-
-        model += [
-            nn.ReflectionPad2d(3),
-            nn.Conv2d(64, input_channels, 7),
-            nn.Tanh(),              # salida en [-1, 1]
-        ]
-        self.model = nn.Sequential(*model)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.model(x)
-
-
-# ─────────────────────────────────────────────
-# Pipeline de Inferencia
-# ─────────────────────────────────────────────
 
 class CycleGANInference:
     """
@@ -101,7 +31,8 @@ class CycleGANInference:
     El modelo se carga UNA sola vez y se reutiliza en cada llamada a run().
     """
 
-    # Transformaciones de preprocesamiento (igual que en entrenamiento)
+    # Transformaciones de preprocesamiento (igual que en entrenamiento,
+    # sin el RandomCrop/Flip que solo aplican durante el entrenamiento)
     _preprocess = transforms.Compose([
         transforms.Resize((256, 256), interpolation=transforms.InterpolationMode.BICUBIC),
         transforms.ToTensor(),                          # [0,255] → [0,1]
@@ -112,23 +43,30 @@ class CycleGANInference:
     def __init__(self, weights_path: str, n_residual: int = 9):
         """
         Args:
-            weights_path: Ruta al archivo .pth del generador.
-            n_residual:   Número de bloques residuales (9 para 256px).
+            weights_path: Ruta al archivo .pth con el state_dict del generador
+                          (NO el checkpoint completo de entrenamiento; ver
+                          export_weights.py para extraerlo desde un checkpoint).
+            n_residual:   Número de bloques residuales (9 para 256px, debe
+                          coincidir con el valor usado en train.py).
         """
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.generator = self._load_generator(weights_path, n_residual)
         print(f"[CycleGANInference] Modelo cargado en {self.device} desde '{weights_path}'")
 
-    def _load_generator(self, path: str, n_residual: int) -> nn.Module:
+    def _load_generator(self, path: str, n_residual: int) -> Generator:
         """Carga el generador con los pesos entrenados."""
-        generator = GeneratorResNet(input_channels=3, n_residual=n_residual)
+        generator = Generator(n_residual=n_residual)
         state_dict = torch.load(path, map_location=self.device, weights_only=True)
 
-        # Compatibilidad: algunos checkpoints guardan todo el estado
-        if "generator" in state_dict:
-            state_dict = state_dict["generator"]
-        elif "model_state_dict" in state_dict:
-            state_dict = state_dict["model_state_dict"]
+        # Compatibilidad: si por error se pasa un checkpoint completo
+        # en vez del state_dict puro, intentamos extraer la clave correcta.
+        if isinstance(state_dict, dict) and "G_AB" in state_dict:
+            raise ValueError(
+                f"El archivo '{path}' parece ser un checkpoint completo de "
+                "entrenamiento (contiene G_AB/G_BA/D_A/D_B), no un state_dict "
+                "de generador. Usa export_weights.py para extraer G_A2B.pth "
+                "y G_B2A.pth a partir de este checkpoint."
+            )
 
         generator.load_state_dict(state_dict)
         generator.to(self.device)
